@@ -73,6 +73,42 @@ restart the postgresql daemon and create the extension:
     $ psql DB -c "CREATE EXTENSION pgsentinel;"
 
 
+Testing
+-------
+
+The regression tests start throwaway PostgreSQL instances, so they need the
+server binaries (`initdb`, `postgres`) of the version `pg_config` points at and
+must run as a non-root user. After `make install`:
+
+    $ cd pgsentinel/src
+    $ make installcheck-all
+
+Each suite gets a fresh instance, and no running server is touched. `make`
+exits non-zero if anything fails, so the command can run unattended:
+
+ * `pgsentinel-test`: sampling, `queryid` and `nested_queryid`, idle in
+   transaction tracking, `pg_stat_statements_history`, privileges;
+ * `pgsentinel-upgrade-test`: the library serves the 1.4.1 and 1.5.1 SQL
+   definitions of the view until `ALTER EXTENSION pgsentinel UPDATE`, and
+   objects built on the 1.5.1 view survive updating to 1.5.2;
+ * `pgsentinel-blockers` (isolation test): `blockers`, `blockerpid` and
+   `blocker_state` checked against `pg_blocking_pids()` for a row lock wait,
+   for a table lock held by two sessions, and for a parallel query whose worker
+   waits on a lock, along with the waiter's other columns;
+ * `pgsentinel-disabled-test`: sampling with `pgsentinel_pgssh.enable = off`.
+
+A failure leaves its differences in `regression.diffs` and
+`output_iso/regression.diffs`.
+
+`DEB_BUILD_GNU_TYPE=1 make installcheck` runs the suites against a server that
+is already running instead, which is how CI uses them. That server has to be
+newly created with `pgsentinel.conf` appended to its configuration: the tests
+expect an empty session history and a `contrib_regression` database that
+pgsentinel's worker is not yet attached to, and they leave
+`pgsentinel_ash.track_idle_trans` on through `ALTER SYSTEM`. Don't point them
+at a server you care about.
+
+
 Usage
 -----
 
@@ -121,6 +157,26 @@ You can see it as samplings of `pg_stat_activity` providing more information:
 * `blockers`: the number of blockers
 * `blockerpid`: the pid of the blocker (if blockers = 1), the pid of one blocker (if blockers > 1)
 * `blocker_state`: state of the blocker (state of the blockerpid) 
+
+### Sampler implementation
+
+On every tick `pgsentinel` collects ASH samples by calling the built-in
+functions `pg_stat_get_activity()` and `pg_blocking_pids()` directly through
+the fmgr, rather than by executing a `pg_stat_activity` self-join through SPI.
+This avoids the cost of parsing, planning and executing that query on each
+sample while still relying only on PostgreSQL's own documented functions: the
+extension consumes the rows `pg_stat_get_activity()` returns and the array of
+blocking pids `pg_blocking_pids()` returns, and builds the blocker resolution
+around those results instead of duplicating core lock-manager internals.
+`pg_blocking_pids()` reports on a session's whole lock group (a parallel leader
+and its workers) and finds nothing unless some member waits on a heavyweight
+lock, so it is called only for the sessions of such groups.
+
+Two further choices keep per-sample overhead low: `quoted_extension_schema()`
+keeps its prepared SPI plan across cycles and `SPI_connect()` is skipped
+altogether when `pgsentinel_pgssh.enable` is off; and `pg_blocking_pids()`
+(which takes `ProcArrayLock` and all 16 lock manager partition locks in shared
+mode) is skipped for sessions that cannot be blocked.
 
 [^1]: Before PostgreSQL 16, `queryid` also comes from `get_parsedinfo()` and therefore matches `nested_queryid`.
 
