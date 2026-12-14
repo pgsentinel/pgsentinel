@@ -46,7 +46,7 @@ jobs:
 
       - name: Show regression.diffs for enabled test
         if: ${{ failure() }}
-        run: cat src/regression.diffs || true
+        run: cat src/regression.diffs src/output_iso/regression.diffs || true
 
       - name: Reset PostgreSQL cluster
         run: |
@@ -60,11 +60,11 @@ jobs:
           pg_ctlcluster ${{ matrix.pg }} test restart
 
       - name: Run pgssh disabled sanity tests
-        run: make installcheck REGRESS=pgsentinel-disabled-test
+        run: make installcheck REGRESS=pgsentinel-disabled-test ISOLATION=
         working-directory: src
         env:
           DEB_BUILD_GNU_TYPE: 1
 
       - name: Show regression.diffs for disabled test
         if: ${{ failure() }}
-        run: cat src/regression.diffs || true
+        run: cat src/regression.diffs src/output_iso/regression.diffs || true

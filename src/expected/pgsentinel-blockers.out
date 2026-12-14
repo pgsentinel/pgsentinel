@@ -1,0 +1,29 @@
+Parsed test spec with 4 sessions
+
+starting permutation: h1_row w_row o_row h1_commit
+step h1_row: BEGIN; UPDATE ash_lock_target SET id = id;
+step w_row: UPDATE ash_lock_target SET id = id; <waiting ...>
+step o_row: DO $$ BEGIN PERFORM ash_check_blocked(1, 'transactionid', 'UPDATE'); END $$;
+step h1_commit: COMMIT;
+step w_row: <... completed>
+
+starting permutation: h1_share h2_share w_excl o_excl h1_commit h2_commit w_commit
+step h1_share: BEGIN; LOCK TABLE ash_lock_target IN ACCESS SHARE MODE;
+step h2_share: BEGIN; LOCK TABLE ash_lock_target IN ACCESS SHARE MODE;
+step w_excl: BEGIN; LOCK TABLE ash_lock_target IN ACCESS EXCLUSIVE MODE; <waiting ...>
+step o_excl: DO $$ BEGIN PERFORM ash_check_blocked(2, 'relation', 'UTILITY'); END $$;
+step h1_commit: COMMIT;
+step h2_commit: COMMIT;
+step w_excl: <... completed>
+step w_commit: COMMIT;
+
+starting permutation: h1_other w_par o_par h1_commit
+step h1_other: BEGIN; LOCK TABLE ash_lock_other IN ACCESS EXCLUSIVE MODE;
+step w_par: 
+    DO $$ BEGIN PERFORM set_config(CASE WHEN current_setting('server_version_num')::int >= 160000
+        THEN 'debug_parallel_query' ELSE 'force_parallel_mode' END, 'on', true); END $$;
+    CREATE TABLE ash_par_out AS SELECT ash_read_other() AS n;
+ <waiting ...>
+step o_par: DO $$ BEGIN PERFORM ash_check_leader_blocked(); END $$;
+step h1_commit: COMMIT;
+step w_par: <... completed>
