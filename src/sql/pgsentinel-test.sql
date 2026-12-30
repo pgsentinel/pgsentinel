@@ -2,7 +2,8 @@ CREATE EXTENSION pg_stat_statements;
 CREATE EXTENSION pgsentinel;
 SET pg_stat_statements.track = 'all';
 select pg_sleep(3);
-select count(*) > 0 AS has_data from pg_active_session_history where queryid in (select queryid from pg_stat_statements);
+select count(*) > 0 and count(memory_bytes) = 0 AS has_data
+from pg_active_session_history where queryid in (select queryid from pg_stat_statements);
 
 CREATE FUNCTION pgsentinel_nested_queryid_test() RETURNS void AS $$
 BEGIN
@@ -87,11 +88,17 @@ select count(*) > 0 AS has_idle_data from pg_active_session_history where state 
 -- The worker keeps sampling when search_path doesn't include pgsentinel's schema
 SET search_path = "$user", public;  -- this session keeps its own
 ALTER SYSTEM SET search_path = 'pg_catalog';
+ALTER SYSTEM SET pgsentinel_ash.track_memory = on;
 select pg_reload_conf();
 SELECT pg_sleep(3), 'pg_catalog only';
-SELECT count(*) > 0 AS has_data_without_public
+-- With one active backend the newest row is the head and stays unfilled.
+SELECT count(*) > 0 AND
+       (current_setting('server_version_num')::integer < 140000 OR
+        (count(memory_bytes) > 0 AND (array_agg(memory_bytes ORDER BY ash_time DESC))[1] IS NULL))
+       AS has_data_without_public
 FROM pg_active_session_history
 WHERE top_level_query LIKE 'SELECT pg_sleep(3), ''pg_catalog only''%';
+ALTER SYSTEM RESET pgsentinel_ash.track_memory;
 ALTER SYSTEM RESET search_path;
 select pg_reload_conf();
 
@@ -113,6 +120,7 @@ CREATE ROLE test_gpi_unprivileged;
 SELECT has_function_privilege('test_gpi_unprivileged', 'get_parsedinfo(int)', 'EXECUTE')
        AS unprivileged_can_execute;
 SET ROLE test_gpi_unprivileged;
+SELECT pgsentinel_log_backend_memory_contexts(pg_backend_pid());
 SELECT count(*) FROM get_parsedinfo(-1);
 RESET ROLE;
 
