@@ -17,9 +17,16 @@
 #include "access/xact.h"
 #include "lib/stringinfo.h"
 #include "pgstat.h"
+#include "portability/instr_time.h"
 #include "executor/spi.h"
 #include "postmaster/bgworker.h"
 #include "storage/ipc.h"
+#if PG_VERSION_NUM >= 140000
+#include "storage/procarray.h"
+#include "storage/procsignal.h"
+#include "utils/backend_status.h"
+#include "utils/fmgrprotos.h"
+#endif
 #include "storage/latch.h"
 #include "storage/proc.h"
 #include "utils/guc.h"
@@ -55,11 +62,13 @@
 PG_MODULE_MAGIC;
 PG_FUNCTION_INFO_V1(pg_active_session_history);
 PG_FUNCTION_INFO_V1(pg_active_session_history_1_5);
+PG_FUNCTION_INFO_V1(pg_active_session_history_1_6);
 PG_FUNCTION_INFO_V1(pg_stat_statements_history);
+PG_FUNCTION_INFO_V1(pgsentinel_log_backend_memory_contexts);
 
 #define PG_ACTIVE_SESSION_HISTORY_COLS_V1_0   28
 #define PG_ACTIVE_SESSION_HISTORY_COLS_V1_5   29
-#define PG_ACTIVE_SESSION_HISTORY_COLS        29
+#define PG_ACTIVE_SESSION_HISTORY_COLS        30
 #define PG_STAT_STATEMENTS_HISTORY_COLS       24
 #define EXTENSION_NAME "pgsentinel"
 
@@ -70,6 +79,7 @@ typedef enum pgashVersion
 {
 	PGASH_V1_0 = 0,
 	PGASH_V1_5,
+	PGASH_V1_6,
 } pgashVersion;
 
 /* Entry point of library loading */
@@ -97,6 +107,11 @@ static int ash_sampling_period = 1;
 static int ash_max_entries = 1000;
 static int pgssh_max_entries = 10000;
 static bool pgssh_enable = false;
+static bool ash_track_memory = false;
+static int ash_log_interrupt_delay = 30;
+/* A running statement may not process SIGHUP until after the worker signals it. */
+#define MEMORY_OFF PG_UINT32_MAX
+#define MEMORY_DELAY (ash_track_memory ? (uint32) ash_log_interrupt_delay : MEMORY_OFF)
 static bool ash_track_idle_trans = false;
 static int ash_restart_wait_time = 2;
 static char *pgsentinelDbName = "postgres";
@@ -315,6 +330,7 @@ typedef struct ashEntry
 	TimestampTz xact_start;
 	TimestampTz query_start;
 	TimestampTz state_change;
+	pg_atomic_uint64 memory_bytes; /* zero if unmeasured */
 } ashEntry;
 
 /* pg_stat_statement_history entry */
@@ -351,7 +367,8 @@ typedef struct pgsshEntry
 /* counters */
 typedef struct intEntry
 {
-	int inserted;
+	pg_atomic_uint32 inserted; /* one-based ring position, zero until first insert */
+	pg_atomic_uint32 memory_delay; /* seconds, zero disables automatic diagnostics */
 	int pgsshinserted;
 } intEntry;
 
@@ -503,7 +520,11 @@ ash_shmem_startup(void)
 																		&found);
 
 	if (!found)
+	{
 		MemSet(AshEntryArray, 0, size);
+		for (i = 0; i < ash_max_entries; i++)
+			pg_atomic_init_u64(&AshEntryArray[i].memory_bytes, 0);
+	}
 
 	size = mul_size(sizeof(intEntry), 1);
 	IntEntryArray = (intEntry *) ShmemInitStruct("int Entry Array", size,
@@ -512,7 +533,8 @@ ash_shmem_startup(void)
 	if (!found)
 	{
 		MemSet(IntEntryArray, 0, size);
-		IntEntryArray[0].inserted=0;
+		pg_atomic_init_u32(&IntEntryArray->inserted, 0);
+		pg_atomic_init_u32(&IntEntryArray->memory_delay, MEMORY_DELAY);
 		IntEntryArray[0].pgsshinserted=0;
 	}
 
@@ -545,6 +567,10 @@ ash_shmem_startup(void)
 	if (!found)
 	{
 		MemSet(ProcEntryArray, 0, size);
+#if PG_VERSION_NUM >= 140000
+		for (i = 0; i < proc_entry_count; i++)
+			pg_atomic_init_u32(&ProcEntryArray[i].dump_pid, 0);
+#endif
 	}
 
 	size = mul_size(pgstat_track_activity_query_size, proc_entry_count);
@@ -861,6 +887,169 @@ pgsentinel_sighup(SIGNAL_ARGS)
 	errno = save_errno;
 }
 
+#if PG_VERSION_NUM >= 140000
+static emit_log_hook_type prev_emit_log_hook;
+
+/* A backend exiting between ASH collection and signaling is routine. */
+static bool
+request_memory_sample(int pid)
+{
+	PGPROC *proc = BackendPidGetProc(pid);
+
+	if (!proc)
+		return false;
+#if PG_VERSION_NUM >= 170000
+	return SendProcSignal(pid, PROCSIG_LOG_MEMORY_CONTEXT, GetNumberFromPGProc(proc)) == 0;
+#else
+	return SendProcSignal(pid, PROCSIG_LOG_MEMORY_CONTEXT, proc->backendId) == 0;
+#endif
+}
+
+/* The worker advances the head before filling it. Skip just that slot. */
+static void
+record_memory_sample(Size bytes)
+{
+	int i = (int) pg_atomic_read_u32(&IntEntryArray->inserted) - 1;
+
+	if (i < 0)
+		return;
+	pg_read_barrier();
+	for (int n = 1; n < ash_max_entries; n++)
+	{
+		if (--i < 0)
+			i = ash_max_entries - 1;
+		if (AshEntryArray[i].pid == MyProcPid &&
+			AshEntryArray[i].backend_start == MyStartTimestamp)
+		{
+			pg_atomic_write_u64(&AshEntryArray[i].memory_bytes, bytes);
+			return;
+		}
+	}
+}
+
+/* Return true to let PostgreSQL log the complete dump. */
+static bool
+handle_memory_dump(void)
+{
+	static TimestampTz last_sample = 0;
+	int i = MyProc ? MyProc - ProcGlobal->allProcs : -1;
+	uint32 pid = MyProcPid;
+	uint32 delay;
+	TimestampTz now;
+	Size bytes;
+	int64 gap = 0;
+
+	if (!ProcEntryArray || !IntEntryArray || !AshEntryArray ||
+		i < 0 || i >= proc_entry_count)
+		return true;
+
+	/* Ignore stale dump requests left by a previous owner of this PGPROC slot. */
+	if (pg_atomic_read_u32(&ProcEntryArray[i].dump_pid) == pid &&
+		pg_atomic_compare_exchange_u32(&ProcEntryArray[i].dump_pid, &pid, 0))
+	{
+		/* A manual dump can also consume a pending sample interrupt. */
+		last_sample = GetCurrentTimestamp();
+		return true;
+	}
+	delay = pg_atomic_read_u32(&IntEntryArray->memory_delay);
+	if (delay == MEMORY_OFF)
+		return true;
+
+	now = GetCurrentTimestamp();
+	bytes = MemoryContextMemAllocated(TopMemoryContext, true);
+	record_memory_sample(bytes);
+
+	/* Time handled interrupts even when no row was eligible. Ignore idle time. */
+	if (MyBEEntry && MyBEEntry->st_state == STATE_RUNNING &&
+		MyBEEntry->st_activity_start_timestamp > 0)
+		gap = now - Max(last_sample, MyBEEntry->st_activity_start_timestamp);
+	last_sample = now;
+
+	if (delay > 0 && gap >= (int64) delay * USECS_PER_SEC)
+	{
+		char *sql = MyBEEntry && MyBEEntry->st_activity_raw ?
+			pgstat_clip_activity(MyBEEntry->st_activity_raw) : NULL;
+
+		ereport(LOG_SERVER_ONLY,
+				(errhidestmt(true), errhidecontext(true),
+				 errmsg("pgsentinel: delayed interrupt processing for PID %d", MyProcPid),
+				 errdetail_log("Sample gap: %.3f s, query ID: " INT64_FORMAT
+							   ", allocated: %zu bytes, activity: %s",
+							   (double) gap / USECS_PER_SEC,
+							   MyBEEntry ? (int64) MyBEEntry->st_query_id : 0,
+							   bytes, sql ? sql : "<unavailable>"),
+				 errbacktrace()));
+		return true;
+	}
+	return false;
+}
+
+static void
+ash_emit_log(ErrorData *edata)
+{
+	static bool suppress_dump = false;
+
+	if (prev_emit_log_hook)
+		prev_emit_log_hook(edata);
+
+	if (edata->elevel != LOG_SERVER_ONLY || !edata->message_id ||
+		!edata->filename || !strstr(edata->filename, "mcxt.c"))
+		return;
+
+	if (strcmp(edata->message_id, "logging memory contexts of PID %d") == 0)
+		suppress_dump = !handle_memory_dump();
+
+	if (suppress_dump)
+	{
+		edata->output_to_server = false;
+		if (strncmp(edata->message_id, "Grand total:", 12) == 0)
+			suppress_dump = false;
+	}
+}
+#endif
+
+Datum
+pgsentinel_log_backend_memory_contexts(PG_FUNCTION_ARGS)
+{
+#if PG_VERSION_NUM >= 140000
+	int pid = PG_GETARG_INT32(0);
+	PGPROC *proc;
+	int i;
+	Datum result;
+
+	if (!ProcEntryArray)
+		return pg_log_backend_memory_contexts(fcinfo);
+#if PG_VERSION_NUM < 150000
+	/* PostgreSQL 14 checks privileges inside the function. */
+	if (!superuser())
+		return pg_log_backend_memory_contexts(fcinfo);
+#endif
+	proc = BackendPidGetProc(pid);
+#if PG_VERSION_NUM >= 150000
+	if (!proc)
+		proc = AuxiliaryPidGetProc(pid);
+#endif
+	i = proc ? proc - ProcGlobal->allProcs : -1;
+	if (i < 0 || i >= proc_entry_count)
+		return pg_log_backend_memory_contexts(fcinfo);
+
+	/* Let the requested dump through and leave signaling and warnings to core. */
+	pg_atomic_exchange_u32(&ProcEntryArray[i].dump_pid, pid);
+	result = pg_log_backend_memory_contexts(fcinfo);
+	if (!DatumGetBool(result))
+	{
+		uint32 expected = pid;
+
+		pg_atomic_compare_exchange_u32(&ProcEntryArray[i].dump_pid, &expected, 0);
+	}
+	return result;
+#else
+	ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("backend memory dumps require PostgreSQL 14 or later")));
+	PG_RETURN_BOOL(false);
+#endif
+}
+
 static void
 ash_entry_store(TimestampTz ash_time, const int pid,
 #if PG_VERSION_NUM >= 130000
@@ -880,8 +1069,9 @@ ash_entry_store(TimestampTz ash_time, const int pid,
 				uint64 nested_queryid, const char *gpi_query,
 				const char *cmdtype)
 {
-	int inserted;
-	inserted=IntEntryArray[0].inserted-1;
+	int inserted = pg_atomic_read_u32(&IntEntryArray->inserted) - 1;
+
+	pg_atomic_write_u64(&AshEntryArray[inserted].memory_bytes, 0);
 	memcpy(AshEntryArray[inserted].usename,usename,Min(strlen(usename)+1,
 																NAMEDATALEN-1));
 	memcpy(AshEntryArray[inserted].datname,datname,Min(strlen(datname)+1,
@@ -947,10 +1137,15 @@ ash_prepare_store(TimestampTz ash_time, const int pid,
 					uint64 nested_queryid, const char *gpi_query,
 					const char *cmdtype)
 {
+	uint32 inserted;
+
 	/* Safety check... */
 	if (!AshEntryArray) { return; }
 
-	IntEntryArray[0].inserted=(IntEntryArray[0].inserted % ash_max_entries) + 1;
+	inserted = pg_atomic_read_u32(&IntEntryArray->inserted);
+	/* Finish the previous slot before making it eligible for sampling. */
+	pg_write_barrier();
+	pg_atomic_write_u32(&IntEntryArray->inserted, (inserted % ash_max_entries) + 1);
 	ash_entry_store(ash_time, pid,
 #if PG_VERSION_NUM >= 130000
 					leader_pid,
@@ -969,6 +1164,7 @@ pgsentinel_main(Datum main_arg)
 	MemoryContext pgsentinel_loop_context;
 	MemoryContext saved_context;
 	bool collect_pgssh_on_idle = false;
+	instr_time sample_start;
 
 	ereport(LOG, (errmsg("starting bgworker pgsentinel")));
 
@@ -983,6 +1179,8 @@ pgsentinel_main(Datum main_arg)
 
 	/* We're now ready to receive signals */
 	BackgroundWorkerUnblockSignals();
+
+	pg_atomic_write_u32(&IntEntryArray->memory_delay, MEMORY_DELAY);
 
 	/* Connect to a database */
 #if (PG_VERSION_NUM < 110000)
@@ -1004,9 +1202,12 @@ pgsentinel_main(Datum main_arg)
 
 	saved_context = MemoryContextSwitchTo(pgsentinel_loop_context);
 
+	INSTR_TIME_SET_CURRENT(sample_start);
 	while (!got_sigterm)
 	{
 		int rc, ret;
+		instr_time elapsed;
+		long timeout;
 		uint64 i;
 		bool gotactives;
 		bool collect_pgssh;
@@ -1019,14 +1220,18 @@ pgsentinel_main(Datum main_arg)
 		gotactives=false; 
 
 letswait:
-		/* Wait necessary amount of time */
+		/* Count collection and signal delivery toward the sampling period. */
+		INSTR_TIME_SET_CURRENT(elapsed);
+		INSTR_TIME_SUBTRACT(elapsed, sample_start);
+		timeout = Max(0L, ash_sampling_period * 1000L -
+					  (long) INSTR_TIME_GET_MILLISEC(elapsed));
 #if PG_VERSION_NUM >= 100000
 		rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_POSTMASTER_DEATH,
-								ash_sampling_period * 1000L,PG_WAIT_EXTENSION);
+								timeout, PG_WAIT_EXTENSION);
 		ResetLatch(MyLatch);
 #else
 		rc = WaitLatch(&MyProc->procLatch, WL_LATCH_SET | WL_TIMEOUT |
-							WL_POSTMASTER_DEATH, ash_sampling_period * 1000L);
+							WL_POSTMASTER_DEATH, timeout);
 		ResetLatch(&MyProc->procLatch);
 #endif
 
@@ -1042,6 +1247,7 @@ letswait:
 			/* Process config file */
 			got_sighup = false;
 			ProcessConfigFile(PGC_SIGHUP);
+			pg_atomic_write_u32(&IntEntryArray->memory_delay, MEMORY_DELAY);
 			ereport(LOG, (errmsg("bgworker pgsentinel signal: processed SIGHUP")));
 		}
 
@@ -1052,6 +1258,10 @@ letswait:
 			proc_exit(0);
 		}
 
+		if (!(rc & WL_TIMEOUT))
+			goto letswait;
+
+		INSTR_TIME_SET_CURRENT(sample_start);
 		SetCurrentStatementStartTimestamp();
 		StartTransactionCommand();
 		PushActiveSnapshot(GetTransactionSnapshot());
@@ -1069,7 +1279,7 @@ letswait:
 			if (pgssh_enable)
 				pgss_schema = quoted_extension_schema("pg_stat_statements",
 													  pgsentinel_loop_context);
-			if (ash_schema != NULL && pgss_schema != NULL)
+			if (ash_schema != NULL && (pgss_schema != NULL || ash_track_memory))
 				api_version = installed_pgash_api_version(ash_schema);
 		}
 
@@ -1355,6 +1565,27 @@ letswait:
 									gpi_queryvalue ? gpi_queryvalue : "\0",
 									cmdtypevalue ? cmdtypevalue : "\0");
 			}
+#if PG_VERSION_NUM >= 140000
+			/* Finish storing the ASH snapshot before pacing memory requests. */
+			if (ash_track_memory && api_version >= PGASH_V1_6)
+			{
+				for (i = 0; i < SPI_processed && !got_sigterm; i++)
+				{
+					bool isnull;
+					int pid = DatumGetInt32(SPI_getbinval(
+						SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 3, &isnull));
+
+					/*
+					 * In limited testing, backend CPU time per memory request was on
+					 * the order of 100 us, though actual costs may vary considerably.
+					 * Stagger requests to avoid brief CPU saturation from waking many
+					 * backends at once, particularly during heavyweight lock contention.
+					 */
+					if (request_memory_sample(pid))
+						pg_usleep(100L);
+				}
+			}
+#endif
 		}
 		SPI_finish();
 		PopActiveSnapshot();
@@ -1453,6 +1684,16 @@ pgsentinel_load_params(void)
 							NULL,
 							NULL,
 							NULL);
+
+	DefineCustomBoolVariable("pgsentinel_ash.track_memory",
+							 "Sample memory allocated by backend memory contexts (PostgreSQL 14+).",
+							 NULL, &ash_track_memory, false, PGC_SIGHUP, 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomIntVariable("pgsentinel_ash.log_interrupt_delay",
+							"Log a backtrace and memory dump for long gaps between active samples (0 disables).",
+							NULL, &ash_log_interrupt_delay, 30, 0, INT_MAX,
+							PGC_SIGHUP, GUC_UNIT_S, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("pgsentinel_ash.track_idle_trans",
 	                        "Track session in idle transaction state.",
@@ -1553,6 +1794,10 @@ _PG_init(void)
 	shmem_startup_hook = ash_shmem_startup;
 	prev_post_parse_analyze_hook = post_parse_analyze_hook;
 	post_parse_analyze_hook = getparsedinfo_post_parse_analyze;
+#if PG_VERSION_NUM >= 140000
+	prev_emit_log_hook = emit_log_hook;
+	emit_log_hook = ash_emit_log;
+#endif
 
 	/* Worker parameter and registration */
 	memset(&worker, 0, sizeof(worker));
@@ -1840,9 +2085,17 @@ pg_active_session_history_internal(FunctionCallInfo fcinfo,
 		else
 			nulls[j++] = true;
 
-		Assert(j == (api_version == PGASH_V1_0 ?
-					 PG_ACTIVE_SESSION_HISTORY_COLS_V1_0 :
-					 PG_ACTIVE_SESSION_HISTORY_COLS_V1_5));
+		if (api_version >= PGASH_V1_6)
+		{
+			uint64 bytes = pg_atomic_read_u64(&AshEntryArray[i].memory_bytes);
+
+			if (show_text && bytes)
+				values[j++] = Int64GetDatum(bytes);
+			else
+				nulls[j++] = true;
+		}
+
+		Assert(j == tupdesc->natts);
 
 		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
 	}
@@ -2100,6 +2353,13 @@ pg_active_session_history_1_5(PG_FUNCTION_ARGS)
 }
 
 Datum
+pg_active_session_history_1_6(PG_FUNCTION_ARGS)
+{
+	pg_active_session_history_internal(fcinfo, PGASH_V1_6);
+	return (Datum) 0;
+}
+
+Datum
 pg_stat_statements_history(PG_FUNCTION_ARGS)
 {
 	pg_stat_statements_history_internal(fcinfo);
@@ -2112,6 +2372,9 @@ _PG_fini(void)
 	/* Uninstall hooks. */
 	shmem_startup_hook = ash_prev_shmem_startup_hook;
 	post_parse_analyze_hook = prev_post_parse_analyze_hook;
+#if PG_VERSION_NUM >= 140000
+	emit_log_hook = prev_emit_log_hook;
+#endif
 }
 
 static bool
@@ -2160,6 +2423,11 @@ pgash_api_version(int natts, pgashVersion api_version)
 			if (api_version != PGASH_V1_0 && api_version != PGASH_V1_5)
 				elog(ERROR, "incorrect number of output arguments");
 			api_version = PGASH_V1_5;
+			break;
+		case PG_ACTIVE_SESSION_HISTORY_COLS:
+			if (api_version != PGASH_V1_0 && api_version != PGASH_V1_6)
+				elog(ERROR, "incorrect number of output arguments");
+			api_version = PGASH_V1_6;
 			break;
 		default:
 			elog(ERROR, "incorrect number of output arguments");

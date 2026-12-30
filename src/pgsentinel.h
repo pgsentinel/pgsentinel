@@ -3,6 +3,7 @@
 
 #include <postgres.h>
 #include "parser/analyze.h"
+#include "port/atomics.h"
 
 /* Check PostgreSQL version */
 #if PG_VERSION_NUM < 90600
@@ -29,6 +30,9 @@ typedef struct procEntry
         uint64 queryid;
         char *query;
         char *cmdtype;
+#if PG_VERSION_NUM >= 140000
+        pg_atomic_uint32 dump_pid; /* explicit dumps only */
+#endif
 } procEntry;
 
 extern procEntry *ProcEntryArray;

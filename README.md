@@ -32,6 +32,22 @@ To get more granular queries statistics, `pgsentinel` samples the `pg_stat_state
 
 `pgsentinel` launches a special background worker for gathering session activities.
 
+On PostgreSQL 14+, set `pgsentinel_ash.track_memory = on` to sample backend
+memory usage (off by default). The `memory_bytes` column reports the total memory
+allocated by `TopMemoryContext` and its descendants, including free space
+retained for reuse and memory unrelated to the current query. It excludes
+shared memory.
+
+To help diagnose long-running queries that fail to check for interrupts,
+`pgsentinel` logs a backtrace, query ID, query text and memory context dump
+when interrupt processing resumes. This requires memory sampling and is
+controlled by `pgsentinel_ash.log_interrupt_delay` (default 30 seconds,
+0 to disable).
+
+**When memory sampling is enabled**, `pgsentinel` suppresses the output of
+PostgreSQL's `pg_log_backend_memory_contexts(pid)` cluster-wide. Use
+`pgsentinel_log_backend_memory_contexts(pid)` instead.
+
 Availability
 ------------
 
@@ -109,6 +125,7 @@ Usage
   | blockers         | integer                  |           |          |  |
   | blockerpid       | integer                  |           |          |  |
   | blocker_state    | text                     |           |          |  |
+  | memory_bytes     | bigint                   |           |          |  |
 
 You can see it as samplings of `pg_stat_activity` providing more information:
 
@@ -121,6 +138,7 @@ You can see it as samplings of `pg_stat_activity` providing more information:
 * `blockers`: the number of blockers
 * `blockerpid`: the pid of the blocker (if blockers = 1), the pid of one blocker (if blockers > 1)
 * `blocker_state`: state of the blocker (state of the blockerpid) 
+* `memory_bytes`: memory allocated by the backend's memory contexts, in bytes (NULL if unavailable)
 
 [^1]: Before PostgreSQL 16, `queryid` also comes from `get_parsedinfo()` and therefore matches `nested_queryid`.
 
@@ -164,6 +182,8 @@ The worker is controlled by the following GUCs:
 | pgsentinel_ash.max_entries     | int4      | Size of pg_active_session_history in-memory ring buffer |            1000 | 1000 |
 | pgsentinel.db_name        | char      |  database the worker should connect to          |          postgres | |
 | pgsentinel_ash.track_idle_trans     | boolean      | track session in idle in transaction state |            false |  |
+| pgsentinel_ash.track_memory     | boolean      | Sample backend memory usage (PostgreSQL 14+) | false |  |
+| pgsentinel_ash.log_interrupt_delay     | int4      | Diagnostic threshold in seconds with memory sampling enabled (0 disables diagnostics) | 30 | 0 |
 | pgsentinel_pgssh.max_entries     | int4      | Size of pg_stat_statements_history in-memory ring buffer |            1000 | 1000 |
 | pgsentinel_pgssh.enable     | boolean      | enable pg_stat_statements_history |            false |  |
 

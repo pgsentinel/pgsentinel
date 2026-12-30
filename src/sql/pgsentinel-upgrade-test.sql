@@ -26,6 +26,9 @@ FROM pg_active_session_history;
 CREATE VIEW pgsentinel_ash_dependency AS
 SELECT * FROM pg_active_session_history;
 
+ALTER EXTENSION pgsentinel UPDATE TO '1.5.2';
+DROP VIEW pgsentinel_ash_dependency;
+
 ALTER EXTENSION pgsentinel UPDATE;
 
 SELECT extversion
@@ -34,12 +37,11 @@ WHERE extname = 'pgsentinel';
 SELECT prosrc
 FROM pg_proc
 WHERE oid = 'pg_active_session_history()'::regprocedure;
-SELECT count(*) = 29 AS has_new_api_columns
+SELECT count(*) = 30 AS has_new_api_columns
 FROM pg_attribute
 WHERE attrelid = 'pg_active_session_history'::regclass
   AND attnum > 0
   AND NOT attisdropped;
 
-DROP VIEW pgsentinel_ash_dependency;
 DROP EXTENSION pgsentinel;
 DROP EXTENSION pg_stat_statements;
