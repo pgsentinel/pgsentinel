@@ -27,7 +27,6 @@
 #include "replication/walsender.h"
 #include "utils/tuplestore.h"
 
-Datum get_parsedinfo(PG_FUNCTION_ARGS);
 PG_FUNCTION_INFO_V1(get_parsedinfo);
 
 /* to create queryid in case of utility statements*/
